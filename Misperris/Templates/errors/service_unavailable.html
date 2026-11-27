@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Servicio no disponible · Mis Perris</title>
+</head>
+<body>
+    <main>
+        <h1>La página no está disponible por el momento</h1>
+        {% if queued %}
+            <p>Guardamos tu envío en una cola local para que un administrador pueda revisarlo cuando se restablezca la conexión.</p>
+        {% elif save_failed %}
+            <p>No pudimos guardar tu envío de forma segura. No quedó en cola; inténtalo nuevamente más tarde.</p>
+        {% else %}
+            <p>No fue posible conectar con la base de datos. Inténtalo nuevamente más tarde.</p>
+        {% endif %}
+    </main>
+</body>
+</html>

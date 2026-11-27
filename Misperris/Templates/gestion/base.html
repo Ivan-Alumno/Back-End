@@ -14,9 +14,14 @@
         {% include "partials/messages.html" %}
         <div class="container">
             <nav class="admin-nav" aria-label="Administración del sitio">
-                <a href="{% url 'gestion_inicio' %}">Solicitudes</a>
-                <a href="{% url 'gestion_mascotas' %}">Mascotas</a>
-                <a href="{% url 'gestion_clientes' %}">Clientes</a>
+                <a class="admin-nav-button{% if request.resolver_match.url_name == 'gestion_inicio' %} is-active{% endif %}"
+                   href="{% url 'gestion_inicio' %}"{% if request.resolver_match.url_name == 'gestion_inicio' %} aria-current="page"{% endif %}>Solicitudes</a>
+                <a class="admin-nav-button{% if request.resolver_match.url_name == 'gestion_envios_pendientes' %} is-active{% endif %}"
+                   href="{% url 'gestion_envios_pendientes' %}"{% if request.resolver_match.url_name == 'gestion_envios_pendientes' %} aria-current="page"{% endif %}>Envíos fuera de línea</a>
+                <a class="admin-nav-button{% if request.resolver_match.url_name in 'gestion_mascotas gestion_mascota_nueva gestion_mascota_editar gestion_mascota_eliminar' %} is-active{% endif %}"
+                   href="{% url 'gestion_mascotas' %}"{% if request.resolver_match.url_name in 'gestion_mascotas gestion_mascota_nueva gestion_mascota_editar gestion_mascota_eliminar' %} aria-current="page"{% endif %}>Mascotas</a>
+                <a class="admin-nav-button{% if request.resolver_match.url_name in 'gestion_clientes gestion_cliente_nuevo gestion_cliente_editar gestion_cliente_eliminar' %} is-active{% endif %}"
+                   href="{% url 'gestion_clientes' %}"{% if request.resolver_match.url_name in 'gestion_clientes gestion_cliente_nuevo gestion_cliente_editar gestion_cliente_eliminar' %} aria-current="page"{% endif %}>Clientes</a>
             </nav>
             {% block content %}{% endblock %}
         </div>

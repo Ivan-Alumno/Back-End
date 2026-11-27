@@ -1,14 +1,18 @@
+import json
+import tempfile
 from decimal import Decimal
 from io import StringIO
+from pathlib import Path
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
+from django.db import OperationalError
 from django.core.management import call_command
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 
-from MascotasAPP.models import Clientes, Mascotas, SolicitudAdopcion
+from MascotasAPP.models import Clientes, Mascotas, OfflineSubmission, SolicitudAdopcion
 from MascotasAPP.permissions import SITE_ADMIN_GROUP_NAME
 
 
@@ -28,14 +32,15 @@ class PublicAdoptionFlowTests(TestCase):
                 response = self.client.get(reverse(route_name))
                 self.assertEqual(response.status_code, 200)
 
+        homepage = self.client.get(reverse('inicio'))
+        self.assertContains(homepage, 'href="/api/"')
+        self.assertContains(homepage, '>API</a>')
+
         gallery = self.client.get(reverse('adoptables'))
         self.assertContains(gallery, 'Inicia sesión para adoptar')
         self.assertNotContains(gallery, 'Crear cuenta')
         self.assertNotContains(gallery, 'Quienes Somos')
-        self.assertNotContains(
-            self.client.get(reverse('login')),
-            'nav-button-light',
-        )
+        self.assertContains(self.client.get(reverse('login')), 'href="/api/"')
 
     def test_login_error_is_rendered_below_password_field(self):
         response = self.client.post(reverse('login'), {
@@ -139,7 +144,7 @@ class PublicAdoptionFlowTests(TestCase):
         self.assertRedirects(response, reverse('inicio'))
         self.assertTrue(response.wsgi_request.user.is_authenticated)
         login_page = self.client.get(reverse('login'))
-        self.assertContains(login_page, 'Perris_Admin')
+        self.assertContains(login_page, 'Admin_perris')
 
     def test_registered_customer_can_submit_only_one_pending_request(self):
         user = get_user_model().objects.create_user(
@@ -362,3 +367,121 @@ class SiteAdministratorTests(TestCase):
         self.assertFalse(account.is_staff)
         self.assertTrue(account.groups.filter(name=SITE_ADMIN_GROUP_NAME).exists())
         self.assertEqual(getpass_mock.call_count, 2)
+
+
+class OfflineSubmissionTests(TestCase):
+    def setUp(self):
+        self.pet = Mascotas.objects.create(
+            nombre='Luna',
+            raza='Mestiza',
+            sexo='H',
+            Edad='1.0',
+            descripcion='Amigable',
+        )
+        self.user = get_user_model().objects.create_user(
+            username='adoptante',
+            password='UnaClaveSegura!482',
+        )
+        self.admin = get_user_model().objects.create_user(
+            username='gestor',
+            password='OtraClaveSegura!482',
+        )
+        group, _ = Group.objects.get_or_create(name=SITE_ADMIN_GROUP_NAME)
+        self.admin.groups.add(group)
+        Clientes.objects.create(
+            usuario=self.user,
+            nombre='Ana',
+            apellido_paterno='Pérez',
+            correo='ana@example.com',
+            telefono='56912345678',
+            direccion='Calle de prueba 123',
+        )
+
+    def test_database_connection_error_saves_safe_post_and_returns_503(self):
+        self.client.force_login(self.user)
+        url = reverse('solicitar_adopcion', args=(self.pet.pk,))
+
+        with tempfile.TemporaryDirectory() as queue_dir:
+            with override_settings(OFFLINE_QUEUE_DIR=queue_dir):
+                with patch.object(
+                    Mascotas.objects,
+                    'select_for_update',
+                    side_effect=OperationalError('database unavailable'),
+                ):
+                    response = self.client.post(url, {
+                        'nota': 'Solicitud de prueba',
+                        'password': 'no-guardar-esta-clave',
+                    })
+
+                self.assertEqual(response.status_code, 503)
+                self.assertContains(
+                    response,
+                    'La página no está disponible por el momento',
+                    status_code=503,
+                )
+                queued_files = list(Path(queue_dir).glob('*.json'))
+                self.assertEqual(len(queued_files), 1)
+                record = json.loads(queued_files[0].read_text(encoding='utf-8'))
+                self.assertEqual(
+                    record['payload']['fields']['nota'],
+                    ['Solicitud de prueba'],
+                )
+                self.assertNotIn('password', record['payload']['fields'])
+
+    def test_local_queue_is_transferred_to_database_when_connection_returns(self):
+        with tempfile.TemporaryDirectory() as queue_dir:
+            with override_settings(OFFLINE_QUEUE_DIR=queue_dir):
+                local_file = Path(queue_dir) / '4d189e23-3d3b-4e27-a61c-d676df189523.json'
+                local_file.write_text(json.dumps({
+                    'id': '4d189e23-3d3b-4e27-a61c-d676df189523',
+                    'received_at': '2026-11-26T10:00:00+00:00',
+                    'method': 'POST',
+                    'path': '/adopcion/solicitar/1/',
+                    'payload': {'fields': {}, 'uploads': []},
+                }), encoding='utf-8')
+
+                self.client.get(reverse('inicio'))
+
+                self.assertFalse(local_file.exists())
+                self.assertTrue(OfflineSubmission.objects.filter(
+                    pk='4d189e23-3d3b-4e27-a61c-d676df189523',
+                    estado='pendiente',
+                ).exists())
+
+    def test_site_admin_can_keep_or_discard_a_queued_record(self):
+        to_keep = OfflineSubmission.objects.create(
+            id='4d189e23-3d3b-4e27-a61c-d676df189524',
+            received_at='2026-11-26T10:00:00+00:00',
+            method='POST',
+            path='/adopcion/solicitar/1/',
+            payload={'fields': {'nota': ['Conservar']}, 'uploads': []},
+        )
+        to_discard = OfflineSubmission.objects.create(
+            id='4d189e23-3d3b-4e27-a61c-d676df189525',
+            received_at='2026-11-26T10:00:00+00:00',
+            method='POST',
+            path='/adopcion/solicitar/1/',
+            payload={'fields': {'nota': ['Descartar']}, 'uploads': []},
+        )
+        self.client.force_login(self.admin)
+
+        page = self.client.get(reverse('gestion_envios_pendientes'))
+        keep_response = self.client.post(reverse(
+            'gestionar_envio_pendiente',
+            args=(to_keep.pk, 'guardar'),
+        ))
+        discard_response = self.client.post(reverse(
+            'gestionar_envio_pendiente',
+            args=(to_discard.pk, 'descartar'),
+        ))
+
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, 'Conservar')
+        self.assertRedirects(keep_response, reverse('gestion_envios_pendientes'))
+        self.assertRedirects(discard_response, reverse('gestion_envios_pendientes'))
+        to_keep.refresh_from_db()
+        to_discard.refresh_from_db()
+        self.assertEqual(to_keep.estado, 'guardada')
+        self.assertEqual(to_keep.payload['fields']['nota'], ['Conservar'])
+        self.assertEqual(to_discard.estado, 'descartada')
+        self.assertEqual(to_discard.payload, {})

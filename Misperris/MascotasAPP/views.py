@@ -1,4 +1,5 @@
 from functools import wraps
+import json
 
 from django.contrib import messages
 from django.contrib.auth import login
@@ -9,9 +10,11 @@ from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_POST, require_http_methods
+from rest_framework.exceptions import ValidationError as DRFValidationError
 
+from MascotasAPI.sync import create_sync_records
 from MascotasAPP.forms import ClienteGestionForm, MascotaGestionForm, RegistroForm
-from MascotasAPP.models import Clientes, Mascotas, SolicitudAdopcion
+from MascotasAPP.models import Clientes, Mascotas, OfflineSubmission, SolicitudAdopcion
 from MascotasAPP.permissions import is_site_admin
 
 
@@ -119,6 +122,86 @@ def gestion_inicio(request):
         'cantidad_mascotas': Mascotas.objects.count(),
         'cantidad_pendientes': solicitudes.filter(estado='pendiente').count(),
     })
+
+
+@site_admin_required
+def gestion_envios_pendientes(request):
+    submissions = [
+        {
+            'submission': submission,
+            'formatted_payload': json.dumps(
+                submission.payload,
+                ensure_ascii=False,
+                indent=2,
+            ),
+        }
+        for submission in OfflineSubmission.objects.filter(estado='pendiente')
+    ]
+    return render(request, 'gestion/offline_submissions.html', {
+        'submissions': submissions,
+    })
+
+
+@site_admin_required
+@require_POST
+def gestionar_envio_pendiente(request, submission_id, accion):
+    if accion not in ('guardar', 'descartar'):
+        raise Http404('Acción no válida.')
+
+    submission = get_object_or_404(
+        OfflineSubmission,
+        pk=submission_id,
+        estado='pendiente',
+    )
+
+    payload = submission.payload if isinstance(submission.payload, dict) else {}
+    if accion == 'guardar' and payload.get('type') == 'api_sync':
+        try:
+            with transaction.atomic():
+                created_records = create_sync_records(
+                    payload.get('entidad'),
+                    payload.get('registros'),
+                )
+                submission.estado = 'guardada'
+                submission.reviewed_at = timezone.now()
+                submission.reviewed_by = request.user
+                submission.save(update_fields=(
+                    'estado',
+                    'reviewed_at',
+                    'reviewed_by',
+                ))
+        except DRFValidationError as error:
+            messages.error(request, f'No se pudo importar el lote: {error.detail}')
+            return redirect('gestion_envios_pendientes')
+        except IntegrityError:
+            messages.error(
+                request,
+                'El lote entra en conflicto con datos existentes y no se importó.',
+            )
+            return redirect('gestion_envios_pendientes')
+
+        messages.success(
+            request,
+            f'Se importaron {len(created_records)} registros del lote.',
+        )
+        return redirect('gestion_envios_pendientes')
+
+    submission.estado = 'guardada' if accion == 'guardar' else 'descartada'
+    submission.reviewed_at = timezone.now()
+    submission.reviewed_by = request.user
+    if accion == 'descartar':
+        submission.payload = {}
+    submission.save(update_fields=(
+        'estado',
+        'reviewed_at',
+        'reviewed_by',
+        'payload',
+    ))
+    if accion == 'guardar':
+        messages.success(request, 'El envío quedó guardado en la base de datos.')
+    else:
+        messages.success(request, 'El envío fue descartado y sus datos se eliminaron.')
+    return redirect('gestion_envios_pendientes')
 
 
 @site_admin_required
@@ -236,6 +319,9 @@ def gestionar_solicitud(request, solicitud_id, accion):
             SolicitudAdopcion.objects.filter(
                 mascota=mascota,
                 estado='pendiente',
-            ).exclude(pk=solicitud.pk).update(estado='rechazada')
+            ).exclude(pk=solicitud.pk).update(
+                estado='rechazada',
+                pending_key=None,
+            )
             messages.success(request, 'Solicitud aprobada y mascota asignada al cliente.')
     return redirect('gestion_inicio')

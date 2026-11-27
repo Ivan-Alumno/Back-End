@@ -12,6 +12,18 @@
     font-weight: 700;
 }
 
+.auth-card form button.btn.btn-adopt {
+    border: 0;
+    background-color: var(--header-red);
+    color: #fff;
+    cursor: pointer;
+}
+
+.auth-card form button.btn.btn-adopt:hover,
+.auth-card form button.btn.btn-adopt:focus-visible {
+    background-color: var(--header-red-dark);
+}
+
 .admin-login-help {
     margin-top: 24px;
     padding: 12px;

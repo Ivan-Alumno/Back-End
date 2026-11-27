@@ -1,4 +1,5 @@
 from decimal import Decimal, ROUND_HALF_UP
+import uuid
 
 from django.core.exceptions import ValidationError
 from django.conf import settings
@@ -10,6 +11,12 @@ from MascotasAPP.validators import validate_email_domain_suffix
 
 # Create your models here.
 class Mascotas(models.Model):
+    offline_id = models.UUIDField(
+        default=uuid.uuid4,
+        unique=True,
+        editable=False,
+        verbose_name="ID de sincronización",
+    )
     nombre = models.CharField(max_length=50, verbose_name="Nombre de la mascota")
     raza = models.CharField(max_length=100, verbose_name="Raza de la mascota", blank=False, null=False)
     sexo = models.CharField(max_length=1, choices=sexos_mascotas, verbose_name="Sexo de la mascota")
@@ -95,6 +102,12 @@ class Mascotas(models.Model):
 
 
 class Clientes(models.Model):
+    offline_id = models.UUIDField(
+        default=uuid.uuid4,
+        unique=True,
+        editable=False,
+        verbose_name="ID de sincronización",
+    )
     usuario = models.OneToOneField(
         settings.AUTH_USER_MODEL,
         null=True,
@@ -107,6 +120,7 @@ class Clientes(models.Model):
     apellido_paterno = models.CharField(max_length=100, verbose_name="Apellido paterno del cliente")
     apellido_materno = models.CharField(max_length=100, blank=True, verbose_name="Apellido materno del cliente")
     correo = models.EmailField(
+        unique=True,
         validators=[validate_email_domain_suffix],
         verbose_name="Correo electrónico",
     )
@@ -125,6 +139,12 @@ class Clientes(models.Model):
 
 
 class SolicitudAdopcion(models.Model):
+    offline_id = models.UUIDField(
+        default=uuid.uuid4,
+        unique=True,
+        editable=False,
+        verbose_name="ID de sincronización",
+    )
     ESTADOS = (
         ('pendiente', 'Pendiente'),
         ('aprobada', 'Aprobada'),
@@ -149,10 +169,27 @@ class SolicitudAdopcion(models.Model):
         default='pendiente',
         verbose_name="Estado",
     )
+    pending_key = models.CharField(
+        max_length=64,
+        unique=True,
+        null=True,
+        blank=True,
+        editable=False,
+    )
     solicitada = models.DateTimeField(
         auto_now_add=True,
         verbose_name="Fecha de solicitud",
     )
+
+    def save(self, *args, **kwargs):
+        self.pending_key = (
+            f'{self.cliente_id}:{self.mascota_id}'
+            if self.estado == 'pendiente'
+            else None
+        )
+        if kwargs.get('update_fields') is not None:
+            kwargs['update_fields'] = set(kwargs['update_fields']) | {'pending_key'}
+        super().save(*args, **kwargs)
 
     class Meta:
         db_table = "db_solicitudes_adopcion"
@@ -162,3 +199,45 @@ class SolicitudAdopcion(models.Model):
 
     def __str__(self):
         return f"{self.cliente} - {self.mascota} ({self.get_estado_display()})"
+
+
+class OfflineSubmission(models.Model):
+    ESTADOS = (
+        ('pendiente', 'Pendiente de revisión'),
+        ('guardada', 'Guardada'),
+        ('descartada', 'Descartada'),
+    )
+
+    id = models.UUIDField(primary_key=True, editable=False)
+    received_at = models.DateTimeField(verbose_name="Recibida")
+    method = models.CharField(max_length=10, verbose_name="Método")
+    path = models.CharField(max_length=500, verbose_name="Ruta")
+    payload = models.JSONField(default=dict, verbose_name="Datos recibidos")
+    estado = models.CharField(
+        max_length=12,
+        choices=ESTADOS,
+        default='pendiente',
+        verbose_name="Estado",
+    )
+    reviewed_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name="Revisada",
+    )
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='envios_fuera_de_linea_revisados',
+        verbose_name="Revisada por",
+    )
+
+    class Meta:
+        db_table = "db_envios_fuera_de_linea"
+        verbose_name = "Envío pendiente por conexión"
+        verbose_name_plural = "Envíos pendientes por conexión"
+        ordering = ('-received_at',)
+
+    def __str__(self):
+        return f"{self.path} ({self.get_estado_display()})"

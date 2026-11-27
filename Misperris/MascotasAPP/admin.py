@@ -5,7 +5,7 @@ from django.contrib.auth.forms import UserChangeForm, UserCreationForm
 from django.contrib.auth.models import User
 from django.utils.html import format_html
 
-from MascotasAPP.models import Clientes, Mascotas, SolicitudAdopcion
+from MascotasAPP.models import Clientes, Mascotas, OfflineSubmission, SolicitudAdopcion
 from MascotasAPP.validators import validate_email_domain_suffix
 
 class ValidatedUserChangeForm(UserChangeForm):
@@ -209,6 +209,29 @@ class SolicitudAdopcionAdmin(admin.ModelAdmin):
         'cliente__correo',
     )
     readonly_fields = ('cliente', 'mascota', 'estado', 'solicitada')
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(OfflineSubmission)
+class OfflineSubmissionAdmin(admin.ModelAdmin):
+    list_display = ('path', 'method', 'estado', 'received_at', 'reviewed_at')
+    list_filter = ('estado', 'method', 'received_at')
+    search_fields = ('path',)
+    readonly_fields = (
+        'id',
+        'received_at',
+        'method',
+        'path',
+        'payload',
+        'estado',
+        'reviewed_at',
+        'reviewed_by',
+    )
 
     def has_add_permission(self, request):
         return False

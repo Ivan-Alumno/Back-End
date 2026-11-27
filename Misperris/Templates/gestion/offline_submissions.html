@@ -1,0 +1,35 @@
+{% extends "gestion/base.html" %}
+
+{% block title %}Envíos fuera de línea{% endblock %}
+
+{% block content %}
+    <h1>Envíos recibidos sin conexión</h1>
+    <p>Los envíos de formularios web se conservan para revisión. Los lotes de la API se validan e importan al guardarlos.</p>
+    <section class="admin-panel">
+        {% for item in submissions %}
+            <article class="request-row">
+                <div>
+                    <h2>{{ item.submission.path }}</h2>
+                    <p><strong>Método:</strong> {{ item.submission.method }} · <strong>Recibido:</strong> {{ item.submission.received_at|date:"d/m/Y H:i" }}</p>
+                    <pre>{{ item.formatted_payload }}</pre>
+                </div>
+                <div class="request-actions">
+                    <form method="post" action="{% url 'gestionar_envio_pendiente' item.submission.pk 'guardar' %}">
+                        {% csrf_token %}
+                        {% if item.submission.payload.type == "api_sync" %}
+                            <button class="btn-admin btn-approve" type="submit">Validar e importar</button>
+                        {% else %}
+                            <button class="btn-admin btn-approve" type="submit">Guardar</button>
+                        {% endif %}
+                    </form>
+                    <form method="post" action="{% url 'gestionar_envio_pendiente' item.submission.pk 'descartar' %}">
+                        {% csrf_token %}
+                        <button class="btn-admin btn-danger" type="submit">Descartar</button>
+                    </form>
+                </div>
+            </article>
+        {% empty %}
+            <p>No hay envíos pendientes de revisión.</p>
+        {% endfor %}
+    </section>
+{% endblock %}

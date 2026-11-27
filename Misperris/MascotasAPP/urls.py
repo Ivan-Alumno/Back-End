@@ -23,6 +23,16 @@ urlpatterns = [
         name='solicitar_adopcion',
     ),
     path('gestion/', views.gestion_inicio, name='gestion_inicio'),
+    path(
+        'gestion/envios-pendientes/',
+        views.gestion_envios_pendientes,
+        name='gestion_envios_pendientes',
+    ),
+    path(
+        'gestion/envios-pendientes/<uuid:submission_id>/<str:accion>/',
+        views.gestionar_envio_pendiente,
+        name='gestionar_envio_pendiente',
+    ),
     path('gestion/clientes/', views.gestion_clientes, name='gestion_clientes'),
     path(
         'gestion/clientes/nuevo/',

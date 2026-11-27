@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Iniciar sesión · Mis Perris</title>
     <link rel="stylesheet" href="{% static 'css/base.css' %}">
-    <link rel="stylesheet" href="{% static 'css/auth.css' %}">
+    <link rel="stylesheet" href="{% static 'css/auth.css' %}?v=2">
 </head>
 <body>
     {% include "partials/header.html" %}
@@ -33,8 +33,8 @@
             <p class="auth-switch">¿Aún no tienes cuenta? <a href="{% url 'registro' %}">Regístrate</a>.</p>
             <p class="admin-login-help">
                 Cuenta de administrador:<br>
-                ° Usuario: <strong>Perris_Admin</strong>.<br>
-                ° Contraseña: <strong>Holitas.01</strong>.
+                ° Usuario: <strong>Admin_Perris</strong><br>
+                ° Contraseña: <strong>Holitas.01</strong>
             </p>
 
         </section>
