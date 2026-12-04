@@ -4,17 +4,25 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Servicio no disponible · Mis Perris</title>
+    <meta http-equiv="refresh" content="3;url=/">
 </head>
 <body>
     <main>
-        <h1>La página no está disponible por el momento</h1>
-        {% if queued %}
-            <p>Guardamos tu envío en una cola local para que un administrador pueda revisarlo cuando se restablezca la conexión.</p>
+        <h1>Ocurrió un problema al procesar tu solicitud</h1>
+        {% if auth_post and queued and login_post %}
+            <p>No se pudo iniciar sesión ahora. El intento quedó en la lista de espera. Vuelve a intentarlo más tarde.</p>
+        {% elif auth_post and queued %}
+            <p>El registro quedó en la lista de espera y será revisado más tarde.</p>
+        {% elif auth_post and save_failed %}
+            <p>No se pudo guardar la solicitud en este momento. Inténtalo más tarde.</p>
+        {% elif queued %}
+            <p>Tu solicitud quedó en la lista de espera y será revisada más tarde.</p>
         {% elif save_failed %}
-            <p>No pudimos guardar tu envío de forma segura. No quedó en cola; inténtalo nuevamente más tarde.</p>
+            <p>No pudimos guardar tu solicitud en este momento. Inténtalo más tarde.</p>
         {% else %}
-            <p>No fue posible conectar con la base de datos. Inténtalo nuevamente más tarde.</p>
+            <p>No fue posible completar la solicitud. Vuelve a intentarlo más tarde.</p>
         {% endif %}
+        <p>Regresando automaticamente al inicio en 3 segundos. <a href="/">Volver ahora</a>.</p>
     </main>
 </body>
 </html>

@@ -4,7 +4,7 @@
 
 {% block content %}
     <h1>Envíos recibidos sin conexión</h1>
-    <p>Los envíos de formularios web se conservan para revisión. Los lotes de la API se validan e importan al guardarlos.</p>
+    <p>Los envíos web se conservan como JSON. Revisa cada solicitud y usa la acción de importación correspondiente para aplicarla.</p>
     <section class="admin-panel">
         {% for item in submissions %}
             <article class="request-row">
@@ -17,9 +17,17 @@
                     <form method="post" action="{% url 'gestionar_envio_pendiente' item.submission.pk 'guardar' %}">
                         {% csrf_token %}
                         {% if item.submission.payload.type == "api_sync" %}
-                            <button class="btn-admin btn-approve" type="submit">Validar e importar</button>
+                            <button class="btn-admin btn-approve" type="submit">Validar e importar lote API</button>
+                        {% elif item.submission.payload.type == "web_registration" %}
+                            <button class="btn-admin btn-approve" type="submit">Validar e importar registro</button>
+                        {% elif item.submission.payload.type == "web_adoption_request" %}
+                            <button class="btn-admin btn-approve" type="submit">Validar e importar adopción</button>
+                        {% elif item.submission.payload.type == "web_admin_form" %}
+                            <button class="btn-admin btn-approve" type="submit">Validar e importar cambios</button>
+                        {% elif item.submission.payload.type == "web_admin_action" %}
+                            <button class="btn-admin btn-approve" type="submit">Validar y aplicar acción</button>
                         {% else %}
-                            <button class="btn-admin btn-approve" type="submit">Guardar</button>
+                            <button class="btn-admin btn-approve" type="submit">Marcar revisado</button>
                         {% endif %}
                     </form>
                     <form method="post" action="{% url 'gestionar_envio_pendiente' item.submission.pk 'descartar' %}">

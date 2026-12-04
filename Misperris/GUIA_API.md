@@ -32,6 +32,8 @@ Crea una solicitud en Thunder Client:
 Presiona `Send`. Copia el valor `access` de la respuesta.
 El endpoint de tokens acepta administradores; una cuenta cliente normal no tiene acceso a la API administrativa.
 
+La raíz `http://127.0.0.1:8000/api/` muestra los enlaces a mascotas, clientes y solicitudes cuando usas un Bearer token válido o ya iniciaste sesión en la web como administrador. No muestra el token. Sin sesión de administrador ni Bearer token responde `401` con `Authentication credentials were not provided.`. Para operar los endpoints desde Thunder Client sigue usando Bearer; la sesión web no se envía automáticamente desde Thunder Client.
+
 Para cada solicitud protegida:
 
 1. Abre la pestaña `Auth`.

@@ -47,10 +47,10 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    'MascotasAPP.middleware.OfflineDatabaseMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
-    'MascotasAPP.middleware.OfflineDatabaseMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
@@ -59,6 +59,12 @@ MIDDLEWARE = [
 
 OFFLINE_QUEUE_DIR = Path(
     os.environ.get('MISPERRIS_OFFLINE_QUEUE_DIR', BASE_DIR / 'offline_queue')
+)
+OFFLINE_ADOPTABLES_SNAPSHOT_PATH = Path(
+    os.environ.get(
+        'MISPERRIS_ADOPTABLES_SNAPSHOT_PATH',
+        BASE_DIR / 'offline_cache' / 'adoptables.json',
+    )
 )
 
 REST_FRAMEWORK = {

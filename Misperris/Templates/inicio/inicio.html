@@ -33,14 +33,14 @@
                     <article class="home-stat-card">
                         <div>
                             <h2>Clientes</h2>
-                            <strong>{{ cantidad_clientes }}</strong>
+                            <strong>{% if offline_mode %}—{% else %}{{ cantidad_clientes }}{% endif %}</strong>
                         </div>
                         <span class="home-stat-icon" aria-hidden="true">♙</span>
                     </article>
                     <article class="home-stat-card">
                         <div>
                             <h2>Mascotas</h2>
-                            <strong>{{ cantidad_mascotas }}</strong>
+                            <strong>{% if offline_mode %}—{% else %}{{ cantidad_mascotas }}{% endif %}</strong>
                         </div>
                         <span class="home-stat-icon" aria-hidden="true">♡</span>
                     </article>
@@ -51,6 +51,9 @@
                 <div class="container section-intro">
                     <h2>Bienvenidos a nuestro club</h2>
                     <p>Somos una comunidad que se dedican a promover el bienestar de las mascotas.</p>
+                    {% if offline_mode %}
+                        <p class="message message-warning" role="status">La página no está completamente disponible por el momento.</p>
+                    {% endif %}
                 </div>
             </section>
 
@@ -70,6 +73,10 @@
                                 <p><strong>Estado:</strong> {{ mascota.get_estado_adopcion_display }}</p>
                             </div>
                         </article>
+                        {% empty %}
+                            {% if offline_mode %}
+                                <p>El contenido no está disponible por el momento.</p>
+                            {% endif %}
                         {% endfor %}
                     </div>
                 </div>

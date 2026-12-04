@@ -94,31 +94,41 @@ class MascotasAPITests(APITestCase):
             status.HTTP_204_NO_CONTENT,
         )
 
-    def test_api_root_is_reachable_without_authentication(self):
+    def test_api_root_requires_authentication_and_returns_default_message(self):
         response = self.client.get(reverse('api-root'))
 
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertContains(response, 'mascotas')
-        self.assertContains(response, 'clientes')
-        self.assertContains(response, 'solicitudes-adopcion')
-
-    def test_api_root_shows_access_token_to_logged_in_site_admin(self):
-        self.client.force_login(self.admin)
-        self.assertIn('api_access_token', self.client.session)
-
-        response = self.client.get(reverse('api-root'))
-
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertIn('access_token', response.data)
-        self.client.credentials(
-            HTTP_AUTHORIZATION='Bearer ' + response.data['access_token']
-        )
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
         self.assertEqual(
-            self.client.get(reverse('mascotas-list')).status_code,
-            status.HTTP_200_OK,
+            response.data['detail'],
+            'Authentication credentials were not provided.',
         )
 
-    def test_django_staff_user_gets_api_token_on_login(self):
+    def test_api_root_with_jwt_lists_only_resources_and_never_exposes_token(self):
+        self.authenticate()
+        response = self.client.get(reverse('api-root'))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            set(response.data),
+            {'mascotas', 'clientes', 'solicitudes-adopcion'},
+        )
+        self.assertNotIn('access_token', response.data)
+        self.assertNotIn('api_access_token', self.client.session)
+
+    def test_site_admin_web_session_sees_resource_links_without_token(self):
+        self.client.force_login(self.admin)
+
+        response = self.client.get(reverse('api-root'))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            set(response.data),
+            {'mascotas', 'clientes', 'solicitudes-adopcion'},
+        )
+        self.assertNotIn('access_token', response.data)
+        self.assertNotIn('api_access_token', self.client.session)
+
+    def test_django_staff_web_session_sees_resource_links_without_token(self):
         staff_user = get_user_model().objects.create_user(
             username='django_staff',
             password='Staff-password-123',
@@ -126,9 +136,14 @@ class MascotasAPITests(APITestCase):
         )
         self.client.force_login(staff_user)
 
-        self.assertIn('api_access_token', self.client.session)
+        self.assertNotIn('api_access_token', self.client.session)
         response = self.client.get(reverse('api-root'))
-        self.assertIn('access_token', response.data)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            set(response.data),
+            {'mascotas', 'clientes', 'solicitudes-adopcion'},
+        )
+        self.assertNotIn('access_token', response.data)
 
     def test_regular_client_cannot_obtain_token_or_access_api(self):
         customer = get_user_model().objects.create_user(
@@ -145,6 +160,8 @@ class MascotasAPITests(APITestCase):
 
         self.client.force_login(customer)
         response = self.client.get(reverse('mascotas-list'))
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        response = self.client.get(reverse('api-root'))
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
     def test_clientes_endpoint_supports_crud(self):
@@ -264,6 +281,8 @@ class MascotasAPITests(APITestCase):
                     status.HTTP_503_SERVICE_UNAVAILABLE,
                 )
                 self.assertTrue(response.json()['encolado'])
+                self.assertNotIn('database', response.json()['detail'].lower())
+                self.assertNotIn('mysql', response.json()['detail'].lower())
                 queued_files = list(Path(queue_dir).glob('*.json'))
                 self.assertEqual(len(queued_files), 1)
                 local_record = json.loads(

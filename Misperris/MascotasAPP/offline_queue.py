@@ -1,13 +1,19 @@
+import base64
 import json
 import hashlib
 import logging
 import os
+import re
 import tempfile
 import uuid
 from datetime import datetime
 from pathlib import Path
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import make_password
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import DatabaseError, transaction
 from django.utils import timezone
 
@@ -32,6 +38,7 @@ _API_CREATE_PATHS = {
     '/api/solicitudes-adopcion/': 'solicitudes_adopcion',
 }
 OFFLINE_API_PATHS = frozenset(_API_CREATE_PATHS) | {'/api/sync/'}
+MAX_WEB_UPLOAD_SIZE = 5 * 1_048_576
 
 
 def _api_sync_payload(request):
@@ -137,21 +144,164 @@ def _safe_payload(request):
     if request.path in OFFLINE_API_PATHS:
         return _api_sync_payload(request)
 
+    if request.path == '/cuenta/registro/':
+        return _registration_payload(request)
+
     fields = {
         key: values
         for key, values in request.POST.lists()
         if not any(part in key.lower() for part in _SENSITIVE_FIELD_PARTS)
     }
-    uploads = [
-        {
-            'field': field_name,
-            'filename': uploaded_file.name,
-            'size': uploaded_file.size,
-            'content_type': uploaded_file.content_type,
+    if request.path == '/cuenta/iniciar-sesion/':
+        return {
+            'type': 'web_login_attempt',
+            'fields': {
+                'username': fields.get('username', [''])[0],
+            },
         }
-        for field_name, uploaded_file in request.FILES.items()
-    ]
-    return {'fields': fields, 'uploads': uploads}
+
+    adoption_match = re.fullmatch(r'/adopcion/solicitar/(\d+)/', request.path)
+    if adoption_match:
+        client_offline_id = request.POST.get('cliente_offline_id')
+        pet_offline_id = request.POST.get('mascota_offline_id')
+        if client_offline_id and pet_offline_id:
+            return {
+                'type': 'web_adoption_request',
+                'cliente_offline_id': client_offline_id,
+                'mascota_offline_id': pet_offline_id,
+            }
+
+    delete_match = re.fullmatch(
+        r'/gestion/(mascotas|clientes)/(\d+)/eliminar/',
+        request.path,
+    )
+    if delete_match:
+        section, record_id = delete_match.groups()
+        return {
+            'type': 'web_admin_action',
+            'entidad': 'mascotas' if section == 'mascotas' else 'clientes',
+            'accion': 'eliminar',
+            'registro_id': int(record_id),
+        }
+
+    solicitud_match = re.fullmatch(
+        r'/gestion/solicitudes/(\d+)/(aprobar|rechazar)/',
+        request.path,
+    )
+    if solicitud_match:
+        record_id, action = solicitud_match.groups()
+        return {
+            'type': 'web_admin_action',
+            'entidad': 'solicitudes_adopcion',
+            'accion': action,
+            'registro_id': int(record_id),
+        }
+
+    admin_form_match = re.fullmatch(
+        r'/gestion/(mascotas|clientes)/(nueva|nuevo|\d+/editar)/',
+        request.path,
+    )
+    if admin_form_match:
+        section, operation = admin_form_match.groups()
+        edit_match = re.fullmatch(r'(\d+)/editar', operation)
+        uploads = _offline_uploads(request)
+        form_fields = {
+            key: values[-1]
+            for key, values in request.POST.lists()
+            if values
+            and not any(part in key.lower() for part in _SENSITIVE_FIELD_PARTS)
+        }
+        return {
+            'type': 'web_admin_form',
+            'entidad': 'mascotas' if section == 'mascotas' else 'clientes',
+            'accion': 'editar' if edit_match else 'crear',
+            'registro_id': int(edit_match.group(1)) if edit_match else None,
+            'fields': form_fields,
+            'uploads': uploads,
+        }
+
+    return {
+        'type': 'web_request',
+        'fields': fields,
+        'uploads': _offline_uploads(request),
+    }
+
+
+def _registration_payload(request):
+    from MascotasAPP.forms import RegistroForm
+
+    form = RegistroForm()
+    field_names = (
+        'username',
+        'correo',
+        'nombre',
+        'apellido_paterno',
+        'apellido_materno',
+        'telefono',
+        'direccion',
+    )
+    try:
+        fields = {
+            name: form.fields[name].clean(request.POST.get(name, ''))
+            for name in field_names
+        }
+        password = form.fields['password1'].clean(
+            request.POST.get('password1', '')
+        )
+        password_confirmation = form.fields['password2'].clean(
+            request.POST.get('password2', '')
+        )
+        if password != password_confirmation:
+            raise DjangoValidationError('Las contraseñas no coinciden.')
+        validate_password(password, user=get_user_model()(
+            username=fields['username'],
+        ))
+    except DjangoValidationError as error:
+        raise ValueError('No se pudo validar el registro offline: ' + ' '.join(
+            error.messages
+        )) from error
+
+    return {
+        'type': 'web_registration',
+        'fields': fields,
+        'password_hash': make_password(password),
+    }
+
+
+def _offline_uploads(request):
+    uploads = []
+    total_size = 0
+    for field_name, uploaded_files in request.FILES.lists():
+        for uploaded_file in uploaded_files:
+            if uploaded_file.size > MAX_WEB_UPLOAD_SIZE:
+                raise ValueError(
+                    'Cada archivo debe pesar como máximo 5 MB para encolarse.'
+                )
+            total_size += uploaded_file.size
+            if total_size > MAX_WEB_UPLOAD_SIZE:
+                raise ValueError(
+                    'El total de archivos supera el máximo offline de 5 MB.'
+                )
+            try:
+                uploaded_file.seek(0)
+                contents = uploaded_file.read()
+                uploaded_file.seek(0)
+            except (OSError, ValueError) as error:
+                raise ValueError(
+                    'No se pudo leer un archivo adjunto para guardarlo offline.'
+                ) from error
+            if len(contents) != uploaded_file.size:
+                raise ValueError(
+                    'No se pudo leer completo un archivo adjunto.'
+                )
+            uploads.append({
+                'field': field_name,
+                'filename': uploaded_file.name,
+                'size': uploaded_file.size,
+                'content_type': uploaded_file.content_type,
+                'content_base64': base64.b64encode(contents).decode('ascii'),
+            })
+    return uploads
 
 
 def store_offline_submission(request):

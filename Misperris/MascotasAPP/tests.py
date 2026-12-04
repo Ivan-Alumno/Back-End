@@ -1,3 +1,4 @@
+import base64
 import json
 import tempfile
 from decimal import Decimal
@@ -6,18 +7,33 @@ from pathlib import Path
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import check_password, identify_hasher, make_password
 from django.contrib.auth.models import Group
 from django.db import OperationalError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
-from django.test import TestCase, override_settings
+from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 
+from MascotasAPP.offline_queue import store_offline_submission
 from MascotasAPP.models import Clientes, Mascotas, OfflineSubmission, SolicitudAdopcion
 from MascotasAPP.permissions import SITE_ADMIN_GROUP_NAME
 
 
+def isolate_adoptables_snapshot(test_case):
+    snapshot_dir = tempfile.TemporaryDirectory()
+    test_case.addCleanup(snapshot_dir.cleanup)
+    test_case.snapshot_path = Path(snapshot_dir.name) / 'adoptables.json'
+    snapshot_settings = override_settings(
+        OFFLINE_ADOPTABLES_SNAPSHOT_PATH=test_case.snapshot_path,
+    )
+    snapshot_settings.enable()
+    test_case.addCleanup(snapshot_settings.disable)
+
+
 class PublicAdoptionFlowTests(TestCase):
     def setUp(self):
+        isolate_adoptables_snapshot(self)
         self.pet = Mascotas.objects.create(
             nombre='Luna',
             raza='Mestiza',
@@ -107,6 +123,10 @@ class PublicAdoptionFlowTests(TestCase):
         self.assertContains(response, 'images/Perros_portada.png')
         self.assertContains(response, 'home-clock')
         self.assertContains(response, 'Edad:</strong> 1 año')
+        self.assertNotContains(
+            response,
+            'La página no está completamente disponible por el momento',
+        )
 
         gallery = self.client.get(reverse('adoptables'))
         self.assertContains(gallery, 'Edad:</strong> 1 año')
@@ -371,6 +391,7 @@ class SiteAdministratorTests(TestCase):
 
 class OfflineSubmissionTests(TestCase):
     def setUp(self):
+        isolate_adoptables_snapshot(self)
         self.pet = Mascotas.objects.create(
             nombre='Luna',
             raza='Mestiza',
@@ -397,9 +418,60 @@ class OfflineSubmissionTests(TestCase):
             direccion='Calle de prueba 123',
         )
 
+    def test_homepage_keeps_its_layout_when_database_is_unavailable(self):
+        with patch.object(
+            Mascotas.objects,
+            'order_by',
+            side_effect=OperationalError('database unavailable'),
+        ):
+            response = self.client.get(reverse('inicio'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'home-banner')
+        self.assertContains(response, 'home-stat-card')
+        self.assertContains(response, 'href="/api/"')
+        self.assertContains(response, 'El contenido no está disponible')
+        self.assertContains(
+            response,
+            'La página no está completamente disponible por el momento',
+        )
+        self.assertNotContains(response, 'base de datos')
+        self.assertNotContains(response, 'MySQL')
+        self.assertNotContains(response, 'Estamos temporalmente sin conexión')
+
+    def test_homepage_refreshes_adoptables_snapshot_while_database_is_available(self):
+        response = self.client.get(reverse('inicio'))
+        snapshot = json.loads(
+            self.snapshot_path.read_text(encoding='utf-8')
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [pet['nombre'] for pet in snapshot['mascotas']],
+            [self.pet.nombre],
+        )
+
+    def test_authentication_forms_remain_available_when_database_is_unavailable(self):
+        with patch(
+            'MascotasAPP.middleware.try_sync_offline_submissions',
+            side_effect=OperationalError('database unavailable'),
+        ):
+            login_page = self.client.get(reverse('login'))
+            registration_page = self.client.get(reverse('registro'))
+
+        self.assertEqual(login_page.status_code, 200)
+        self.assertContains(login_page, 'name="username"')
+        self.assertContains(login_page, 'name="password"')
+        self.assertEqual(registration_page.status_code, 200)
+        self.assertContains(registration_page, 'name="password1"')
+        self.assertContains(registration_page, 'name="password2"')
+        self.assertIn('csrftoken', login_page.cookies)
+        self.assertIn('csrftoken', registration_page.cookies)
+
     def test_database_connection_error_saves_safe_post_and_returns_503(self):
         self.client.force_login(self.user)
         url = reverse('solicitar_adopcion', args=(self.pet.pk,))
+        client = Clientes.objects.get(usuario=self.user)
 
         with tempfile.TemporaryDirectory() as queue_dir:
             with override_settings(OFFLINE_QUEUE_DIR=queue_dir):
@@ -411,22 +483,308 @@ class OfflineSubmissionTests(TestCase):
                     response = self.client.post(url, {
                         'nota': 'Solicitud de prueba',
                         'password': 'no-guardar-esta-clave',
+                        'cliente_offline_id': str(client.offline_id),
+                        'mascota_offline_id': str(self.pet.offline_id),
                     })
 
                 self.assertEqual(response.status_code, 503)
                 self.assertContains(
                     response,
-                    'La página no está disponible por el momento',
+                    'Ocurrió un problema al procesar tu solicitud',
+                    status_code=503,
+                )
+                self.assertContains(
+                    response,
+                    'lista de espera',
+                    status_code=503,
+                )
+                self.assertNotContains(response, 'base de datos', status_code=503)
+                self.assertNotContains(response, 'MySQL', status_code=503)
+                self.assertContains(
+                    response,
+                    '<meta http-equiv="refresh" content="3;url=/">',
                     status_code=503,
                 )
                 queued_files = list(Path(queue_dir).glob('*.json'))
                 self.assertEqual(len(queued_files), 1)
                 record = json.loads(queued_files[0].read_text(encoding='utf-8'))
                 self.assertEqual(
-                    record['payload']['fields']['nota'],
-                    ['Solicitud de prueba'],
+                    record['payload']['type'],
+                    'web_adoption_request',
                 )
-                self.assertNotIn('password', record['payload']['fields'])
+                self.assertEqual(
+                    record['payload']['cliente_offline_id'],
+                    str(client.offline_id),
+                )
+                self.assertEqual(
+                    record['payload']['mascota_offline_id'],
+                    str(self.pet.offline_id),
+                )
+                self.assertNotIn('no-guardar-esta-clave', Path(queue_dir).joinpath(
+                    queued_files[0].name
+                ).read_text(encoding='utf-8'))
+
+    def test_login_database_error_queues_username_without_password(self):
+        with tempfile.TemporaryDirectory() as queue_dir:
+            with override_settings(OFFLINE_QUEUE_DIR=queue_dir):
+                with patch(
+                    'django.contrib.auth.backends.ModelBackend.authenticate',
+                    side_effect=OperationalError('database unavailable'),
+                ):
+                    response = self.client.post(
+                        reverse('login'),
+                        {
+                            'username': 'adoptante',
+                            'password': 'no-guardar-esta-clave',
+                        },
+                    )
+
+                self.assertEqual(response.status_code, 503)
+                self.assertContains(
+                    response,
+                    'No se pudo iniciar sesión ahora',
+                    status_code=503,
+                )
+                self.assertContains(
+                    response,
+                    '<meta http-equiv="refresh" content="3;url=/">',
+                    status_code=503,
+                )
+                queued_files = list(Path(queue_dir).glob('*.json'))
+                self.assertEqual(len(queued_files), 1)
+                queued_record = json.loads(
+                    queued_files[0].read_text(encoding='utf-8')
+                )
+                self.assertEqual(
+                    queued_record['payload'],
+                    {
+                        'type': 'web_login_attempt',
+                        'fields': {'username': 'adoptante'},
+                    },
+                )
+
+    def test_registration_is_queued_as_json_with_a_password_hash(self):
+        request = RequestFactory().post(
+            '/cuenta/registro/',
+            {
+                'username': 'offline_user',
+                'password1': 'UnaClaveSegura!482',
+                'password2': 'UnaClaveSegura!482',
+                'correo': 'offline@example.com',
+                'nombre': 'Offline',
+                'apellido_paterno': 'Usuario',
+                'apellido_materno': '',
+                'telefono': '56912345678',
+                'direccion': 'Calle offline 123',
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as queue_dir:
+            with override_settings(OFFLINE_QUEUE_DIR=queue_dir):
+                store_offline_submission(request)
+                queued_file = next(Path(queue_dir).glob('*.json'))
+                queued_record = json.loads(
+                    queued_file.read_text(encoding='utf-8')
+                )
+
+        payload = queued_record['payload']
+        self.assertEqual(payload['type'], 'web_registration')
+        self.assertNotIn('password1', payload)
+        identify_hasher(payload['password_hash'])
+        self.assertTrue(check_password(
+            'UnaClaveSegura!482',
+            payload['password_hash'],
+        ))
+
+    def test_web_form_queue_json_keeps_uploaded_file_contents(self):
+        image_bytes = b'fake image bytes for offline queue'
+        request = RequestFactory().post(
+            '/gestion/mascotas/nueva/',
+            {
+                'nombre': 'Foto pendiente',
+                'foto': SimpleUploadedFile(
+                    'mascota.jpg',
+                    image_bytes,
+                    content_type='image/jpeg',
+                ),
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as queue_dir:
+            with override_settings(OFFLINE_QUEUE_DIR=queue_dir):
+                store_offline_submission(request)
+                queued_file = next(Path(queue_dir).glob('*.json'))
+                queued_record = json.loads(
+                    queued_file.read_text(encoding='utf-8')
+                )
+
+        upload = queued_record['payload']['uploads'][0]
+        self.assertEqual(upload['filename'], 'mascota.jpg')
+        self.assertEqual(
+            base64.b64decode(upload['content_base64']),
+            image_bytes,
+        )
+
+    def test_adoptables_keep_the_gallery_layout_when_database_is_down(self):
+        with patch.object(
+            Mascotas.objects,
+            'all',
+            side_effect=OperationalError('database unavailable'),
+        ):
+            response = self.client.get(reverse('adoptables'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'site-header')
+        self.assertContains(response, 'pet-grid')
+        self.assertContains(
+            response,
+            '/media/Mascotas/Dificultades_tecnicas.jpg',
+        )
+        self.assertContains(response, 'Información temporalmente no disponible')
+
+    def test_adoptables_snapshot_is_saved_and_shown_when_database_is_down(self):
+        extra_pets = [
+            Mascotas.objects.create(
+                nombre=f'Mascota {index}',
+                raza='Mestiza',
+                sexo='H',
+                Edad='1.0',
+                descripcion=f'Descripción {index}',
+            )
+            for index in (2, 3)
+        ]
+        expected_names = {self.pet.nombre} | {
+            pet.nombre for pet in extra_pets
+        }
+
+        with tempfile.TemporaryDirectory() as snapshot_dir:
+            snapshot_path = Path(snapshot_dir) / 'adoptables.json'
+            with override_settings(
+                OFFLINE_ADOPTABLES_SNAPSHOT_PATH=snapshot_path,
+            ):
+                online_response = self.client.get(reverse('adoptables'))
+                snapshot = json.loads(
+                    snapshot_path.read_text(encoding='utf-8')
+                )
+                self.assertEqual(online_response.status_code, 200)
+                self.assertEqual(len(snapshot['mascotas']), 3)
+                self.assertEqual(
+                    {pet['nombre'] for pet in snapshot['mascotas']},
+                    expected_names,
+                )
+
+                with patch.object(
+                    Mascotas.objects,
+                    'all',
+                    side_effect=OperationalError('database unavailable'),
+                ):
+                    offline_response = self.client.get(reverse('adoptables'))
+
+        self.assertEqual(offline_response.status_code, 200)
+        for name in expected_names:
+            self.assertContains(offline_response, name)
+        self.assertContains(
+            offline_response,
+            'Mostrando las últimas mascotas',
+        )
+
+    def test_admin_can_import_queued_registration(self):
+        submission = OfflineSubmission.objects.create(
+            id='4d189e23-3d3b-4e27-a61c-d676df189526',
+            received_at='2026-11-26T10:00:00+00:00',
+            method='POST',
+            path='/cuenta/registro/',
+            payload={
+                'type': 'web_registration',
+                'fields': {
+                    'username': 'queued_user',
+                    'correo': 'queued@example.com',
+                    'nombre': 'Usuario',
+                    'apellido_paterno': 'En cola',
+                    'apellido_materno': '',
+                    'telefono': '56912345678',
+                    'direccion': 'Calle de prueba 123',
+                },
+                'password_hash': make_password('UnaClaveSegura!482'),
+            },
+        )
+        self.client.force_login(self.admin)
+
+        response = self.client.post(reverse(
+            'gestionar_envio_pendiente',
+            args=(submission.pk, 'guardar'),
+        ))
+
+        self.assertRedirects(response, reverse('gestion_envios_pendientes'))
+        created_user = get_user_model().objects.get(username='queued_user')
+        self.assertTrue(created_user.check_password('UnaClaveSegura!482'))
+        self.assertTrue(Clientes.objects.filter(usuario=created_user).exists())
+        submission.refresh_from_db()
+        self.assertEqual(submission.estado, 'guardada')
+
+    def test_admin_can_import_queued_adoption_request(self):
+        client = Clientes.objects.get(usuario=self.user)
+        submission = OfflineSubmission.objects.create(
+            id='4d189e23-3d3b-4e27-a61c-d676df189527',
+            received_at='2026-11-26T10:00:00+00:00',
+            method='POST',
+            path=f'/adopcion/solicitar/{self.pet.pk}/',
+            payload={
+                'type': 'web_adoption_request',
+                'cliente_offline_id': str(client.offline_id),
+                'mascota_offline_id': str(self.pet.offline_id),
+            },
+        )
+        self.client.force_login(self.admin)
+
+        response = self.client.post(reverse(
+            'gestionar_envio_pendiente',
+            args=(submission.pk, 'guardar'),
+        ))
+
+        self.assertRedirects(response, reverse('gestion_envios_pendientes'))
+        self.assertTrue(SolicitudAdopcion.objects.filter(
+            cliente=client,
+            mascota=self.pet,
+            estado='pendiente',
+        ).exists())
+        submission.refresh_from_db()
+        self.assertEqual(submission.estado, 'guardada')
+
+    def test_admin_can_import_queued_mascota_form(self):
+        submission = OfflineSubmission.objects.create(
+            id='4d189e23-3d3b-4e27-a61c-d676df189528',
+            received_at='2026-11-26T10:00:00+00:00',
+            method='POST',
+            path='/gestion/mascotas/nueva/',
+            payload={
+                'type': 'web_admin_form',
+                'entidad': 'mascotas',
+                'accion': 'crear',
+                'registro_id': None,
+                'fields': {
+                    'nombre': 'Cola',
+                    'raza': 'Mestiza',
+                    'sexo': 'D',
+                    'Edad': '0.5',
+                    'descripcion': 'Mascota agregada sin conexión',
+                    'estado_adopcion': 'disponible',
+                    'adoptado_por': '',
+                },
+                'uploads': [],
+            },
+        )
+        self.client.force_login(self.admin)
+
+        response = self.client.post(reverse(
+            'gestionar_envio_pendiente',
+            args=(submission.pk, 'guardar'),
+        ))
+
+        self.assertRedirects(response, reverse('gestion_envios_pendientes'))
+        self.assertTrue(Mascotas.objects.filter(nombre='Cola').exists())
+        submission.refresh_from_db()
+        self.assertEqual(submission.estado, 'guardada')
 
     def test_local_queue_is_transferred_to_database_when_connection_returns(self):
         with tempfile.TemporaryDirectory() as queue_dir:

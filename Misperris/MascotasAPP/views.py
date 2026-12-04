@@ -1,9 +1,17 @@
 from functools import wraps
+import base64
+import copy
 import json
+import logging
 
+from django.conf import settings
 from django.contrib import messages
+from django.contrib.auth import get_user_model
 from django.contrib.auth import login
 from django.contrib.auth.decorators import login_required
+from django.contrib.auth.hashers import identify_hasher
+from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, transaction
 from django.db.models import ProtectedError
 from django.http import Http404
@@ -15,11 +23,24 @@ from rest_framework.exceptions import ValidationError as DRFValidationError
 from MascotasAPI.sync import create_sync_records
 from MascotasAPP.forms import ClienteGestionForm, MascotaGestionForm, RegistroForm
 from MascotasAPP.models import Clientes, Mascotas, OfflineSubmission, SolicitudAdopcion
+from MascotasAPP.offline_snapshot import save_adoptables_snapshot
 from MascotasAPP.permissions import is_site_admin
+from MascotasAPP.validators import validate_email_domain_suffix
+
+
+logger = logging.getLogger(__name__)
+
+
+def _update_adoptables_snapshot(mascotas):
+    try:
+        save_adoptables_snapshot(mascotas)
+    except OSError:
+        logger.exception('No se pudo actualizar la instantánea de Adoptables.')
 
 
 def inicio(request):
-    mascotas = Mascotas.objects.order_by('-añadido')[:6]
+    mascotas = list(Mascotas.objects.order_by('-añadido')[:6])
+    _update_adoptables_snapshot(mascotas[:3])
     return render(request, 'inicio/inicio.html', {
         'mascotas': mascotas,
         'cantidad_clientes': Clientes.objects.count(),
@@ -29,7 +50,14 @@ def inicio(request):
 
 
 def adoptables(request):
-    mascotas = Mascotas.objects.all()
+    mascotas = list(Mascotas.objects.all())
+    mascotas_recientes = sorted(
+        mascotas,
+        key=lambda mascota: mascota.añadido,
+        reverse=True,
+    )[:3]
+    _update_adoptables_snapshot(mascotas_recientes)
+
     cliente = Clientes.objects.filter(usuario=request.user).first() if request.user.is_authenticated else None
     solicitudes_pendientes = set()
     if cliente:
@@ -42,6 +70,10 @@ def adoptables(request):
     return render(request, 'mascotas/adoptables.html', {
         'mascotas': mascotas,
         'puede_solicitar': cliente is not None,
+        'cliente_offline_id': cliente.offline_id if cliente else '',
+        'fallback_image_url': (
+            f'{settings.MEDIA_URL}Mascotas/Dificultades_tecnicas.jpg'
+        ),
         'solicitudes_pendientes': solicitudes_pendientes,
         'es_admin_sitio': is_site_admin(request.user),
     })
@@ -130,7 +162,7 @@ def gestion_envios_pendientes(request):
         {
             'submission': submission,
             'formatted_payload': json.dumps(
-                submission.payload,
+                _payload_for_display(submission.payload),
                 ensure_ascii=False,
                 indent=2,
             ),
@@ -140,6 +172,197 @@ def gestion_envios_pendientes(request):
     return render(request, 'gestion/offline_submissions.html', {
         'submissions': submissions,
     })
+
+
+def _payload_for_display(payload):
+    display_payload = copy.deepcopy(payload)
+    if not isinstance(display_payload, dict):
+        return display_payload
+    if 'password_hash' in display_payload:
+        display_payload['password_hash'] = '[contraseña protegida]'
+    for upload in display_payload.get('uploads', []):
+        if 'content_base64' in upload:
+            upload['content_base64'] = (
+                f"[contenido de archivo guardado: {upload.get('size', 0)} bytes]"
+            )
+    return display_payload
+
+
+def _import_web_registration(payload):
+    fields = payload.get('fields')
+    password_hash = payload.get('password_hash')
+    required_fields = {
+        'username',
+        'correo',
+        'nombre',
+        'apellido_paterno',
+        'apellido_materno',
+        'telefono',
+        'direccion',
+    }
+    if (
+        not isinstance(fields, dict)
+        or not required_fields.issubset(fields)
+        or not all(isinstance(fields[name], str) for name in required_fields)
+        or not isinstance(password_hash, str)
+    ):
+        raise ValidationError('El JSON del registro está incompleto.')
+
+    try:
+        identify_hasher(password_hash)
+        validate_email_domain_suffix(fields['correo'])
+    except (KeyError, ValidationError, ValueError) as error:
+        raise ValidationError('El JSON del registro no es válido.') from error
+
+    user_model = get_user_model()
+    email = fields['correo'].strip()
+    if user_model.objects.filter(username=fields['username']).exists():
+        raise ValidationError('Ese nombre de usuario ya está registrado.')
+    if (
+        user_model.objects.filter(email__iexact=email).exists()
+        or Clientes.objects.filter(correo__iexact=email).exists()
+    ):
+        raise ValidationError('Ese correo ya está asociado a una cuenta.')
+
+    user = user_model(
+        username=fields['username'],
+        email=email,
+    )
+    user.password = password_hash
+    user.full_clean()
+    user.save()
+
+    cliente = Clientes(
+        usuario=user,
+        nombre=fields['nombre'],
+        apellido_paterno=fields['apellido_paterno'],
+        apellido_materno=fields.get('apellido_materno', ''),
+        correo=email,
+        telefono=fields['telefono'],
+        direccion=fields['direccion'],
+    )
+    cliente.full_clean()
+    cliente.save()
+
+
+def _import_web_adoption_request(payload):
+    try:
+        cliente = Clientes.objects.get(
+            offline_id=payload['cliente_offline_id'],
+        )
+        mascota = Mascotas.objects.get(
+            offline_id=payload['mascota_offline_id'],
+        )
+    except (KeyError, Clientes.DoesNotExist, Mascotas.DoesNotExist) as error:
+        raise ValidationError(
+            'No se encontró el cliente o la mascota de esta solicitud.'
+        ) from error
+
+    if mascota.estado_adopcion != 'disponible' or mascota.adoptado_por_id:
+        raise ValidationError('La mascota ya no está disponible.')
+    if SolicitudAdopcion.objects.filter(
+        cliente=cliente,
+        mascota=mascota,
+        estado='pendiente',
+    ).exists():
+        raise ValidationError(
+            'Ya existe una solicitud pendiente para esta pareja cliente-mascota.'
+        )
+    SolicitudAdopcion.objects.create(cliente=cliente, mascota=mascota)
+
+
+def _import_web_admin_form(payload):
+    entity = payload.get('entidad')
+    action = payload.get('accion')
+    fields = payload.get('fields')
+    if entity not in ('mascotas', 'clientes') or not isinstance(fields, dict):
+        raise ValidationError('El JSON del formulario administrativo no es válido.')
+
+    model, form_class = (
+        (Mascotas, MascotaGestionForm)
+        if entity == 'mascotas'
+        else (Clientes, ClienteGestionForm)
+    )
+    instance = None
+    if action == 'editar':
+        instance = model.objects.filter(pk=payload.get('registro_id')).first()
+        if instance is None:
+            raise ValidationError('El registro que se quiere editar ya no existe.')
+    elif action != 'crear':
+        raise ValidationError('La acción del formulario administrativo no es válida.')
+
+    uploaded_files = {}
+    try:
+        for upload in payload.get('uploads', []):
+            contents = base64.b64decode(
+                upload['content_base64'],
+                validate=True,
+            )
+            uploaded_files[upload['field']] = SimpleUploadedFile(
+                upload['filename'],
+                contents,
+                content_type=upload.get('content_type') or 'application/octet-stream',
+            )
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValidationError('No se pudo reconstruir un archivo adjunto.') from error
+
+    form = form_class(
+        data=fields,
+        files=uploaded_files,
+        instance=instance,
+    )
+    if not form.is_valid():
+        raise ValidationError(form.errors)
+    form.save()
+
+
+def _import_web_admin_action(payload):
+    entity = payload.get('entidad')
+    action = payload.get('accion')
+    record_id = payload.get('registro_id')
+
+    if entity in ('mascotas', 'clientes') and action == 'eliminar':
+        model = Mascotas if entity == 'mascotas' else Clientes
+        instance = model.objects.filter(pk=record_id).first()
+        if instance is None:
+            raise ValidationError('El registro que se quiere eliminar ya no existe.')
+        try:
+            instance.delete()
+        except ProtectedError as error:
+            raise ValidationError(
+                'El registro tiene dependencias y no se puede eliminar.'
+            ) from error
+        return
+
+    if entity == 'solicitudes_adopcion' and action in ('aprobar', 'rechazar'):
+        solicitud = SolicitudAdopcion.objects.select_related(
+            'cliente',
+            'mascota',
+        ).filter(pk=record_id).first()
+        if solicitud is None:
+            raise ValidationError('La solicitud ya no existe.')
+        if solicitud.estado != 'pendiente':
+            raise ValidationError('La solicitud ya fue procesada.')
+        if action == 'rechazar':
+            solicitud.estado = 'rechazada'
+            solicitud.save(update_fields=('estado',))
+            return
+
+        mascota = Mascotas.objects.select_for_update().filter(
+            pk=solicitud.mascota_id,
+        ).first()
+        if mascota is None:
+            raise ValidationError('La mascota de la solicitud ya no existe.')
+        if mascota.estado_adopcion != 'disponible' or mascota.adoptado_por_id:
+            raise ValidationError('La mascota ya no está disponible.')
+        mascota.adoptado_por = solicitud.cliente
+        mascota.estado_adopcion = 'adoptado'
+        mascota.save(update_fields=('adoptado_por', 'estado_adopcion'))
+        solicitud.estado = 'aprobada'
+        solicitud.save(update_fields=('estado',))
+        return
+
+    raise ValidationError('La acción administrativa offline no es válida.')
 
 
 @site_admin_required
@@ -186,6 +409,41 @@ def gestionar_envio_pendiente(request, submission_id, accion):
         )
         return redirect('gestion_envios_pendientes')
 
+    if accion == 'guardar' and payload.get('type') in {
+        'web_registration',
+        'web_adoption_request',
+        'web_admin_form',
+        'web_admin_action',
+    }:
+        try:
+            with transaction.atomic():
+                if payload['type'] == 'web_registration':
+                    _import_web_registration(payload)
+                    success_message = 'La cuenta y el perfil cliente fueron creados.'
+                elif payload['type'] == 'web_adoption_request':
+                    _import_web_adoption_request(payload)
+                    success_message = 'La solicitud de adopción fue importada.'
+                elif payload['type'] == 'web_admin_form':
+                    _import_web_admin_form(payload)
+                    success_message = 'Los cambios del formulario fueron importados.'
+                else:
+                    _import_web_admin_action(payload)
+                    success_message = 'La acción administrativa fue aplicada.'
+                submission.estado = 'guardada'
+                submission.reviewed_at = timezone.now()
+                submission.reviewed_by = request.user
+                submission.save(update_fields=(
+                    'estado',
+                    'reviewed_at',
+                    'reviewed_by',
+                ))
+        except (ValidationError, IntegrityError) as error:
+            messages.error(request, f'No se pudo importar el envío: {error}')
+            return redirect('gestion_envios_pendientes')
+
+        messages.success(request, success_message)
+        return redirect('gestion_envios_pendientes')
+
     submission.estado = 'guardada' if accion == 'guardar' else 'descartada'
     submission.reviewed_at = timezone.now()
     submission.reviewed_by = request.user
@@ -198,7 +456,13 @@ def gestionar_envio_pendiente(request, submission_id, accion):
         'payload',
     ))
     if accion == 'guardar':
-        messages.success(request, 'El envío quedó guardado en la base de datos.')
+        if payload.get('type') in ('web_request', 'web_login_attempt'):
+            messages.success(
+                request,
+                'El envío quedó marcado como revisado; no se ejecutó automáticamente.',
+            )
+        else:
+            messages.success(request, 'El envío quedó guardado en la base de datos.')
     else:
         messages.success(request, 'El envío fue descartado y sus datos se eliminaron.')
     return redirect('gestion_envios_pendientes')

@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+{% load static %}
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Mis Perris · Contenido no disponible</title>
+    <link rel="stylesheet" href="{% static 'css/base.css' %}">
+</head>
+<body>
+    {% include "partials/header.html" %}
+    <main class="container">
+        <h1>Mis Perris sigue disponible</h1>
+        <p>Esta sección no está disponible en este momento. Puedes seguir navegando por el inicio y Adoptables o volver a intentarlo más tarde.</p>
+        <p><a class="btn" href="{% url 'inicio' %}">Ir al inicio</a></p>
+    </main>
+</body>
+</html>

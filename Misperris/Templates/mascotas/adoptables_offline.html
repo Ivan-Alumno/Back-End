@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+{% load static %}
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Galería de mascotas · Disponibilidad limitada</title>
+    <link rel="stylesheet" href="{% static 'css/base.css' %}">
+    <link rel="stylesheet" href="{% static 'css/pets.css' %}">
+</head>
+<body>
+    <main>
+        <section class="section">
+            <div class="container">
+                <h1 class="gallery-title">Galería de mascotas</h1>
+                <article class="pet-card">
+                    <img src="{{ fallback_image_url }}" alt="Contenido no disponible">
+                    <div class="pet-info">
+                        <h2>Información temporalmente no disponible</h2>
+                        <p>No podemos mostrar esta información en este momento. Inténtalo más tarde.</p>
+                        <a class="btn btn-adopt" href="/adoptables/">Volver a intentar</a>
+                    </div>
+                </article>
+            </div>
+        </section>
+    </main>
+</body>
+</html>

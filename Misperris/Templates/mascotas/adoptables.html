@@ -18,17 +18,24 @@
             <section class="section" id="mascotas">
                 <div class="container">
                     <h2 class="gallery-title">Galería de mascotas</h2>
+                    {% if offline_mode and mascotas %}
+                        <p class="offline-gallery-note">Mostrando las últimas mascotas; la información puede no estar actualizada.</p>
+                    {% endif %}
                     <div class="pet-grid">
                         {% for mascota in mascotas %}
                         <article class="pet-card">
-                            {% if mascota.foto %}
-                            <img src="{{ mascota.foto.url }}" alt="{{ mascota.nombre }}">
+                            {% if offline_mode %}
+                            <img src="{{ mascota.foto_url|default:fallback_image_url }}" alt="{{ mascota.nombre }}" onerror="this.onerror=null;this.src='{{ fallback_image_url }}';">
+                            {% elif mascota.foto %}
+                            <img src="{{ mascota.foto.url }}" alt="{{ mascota.nombre }}" onerror="this.onerror=null;this.src='{{ fallback_image_url }}';">
+                            {% else %}
+                            <img src="{{ fallback_image_url }}" alt="Imagen no disponible">
                             {% endif %}
                             <div class="pet-info">
                                 <h3>{{ mascota.nombre }}</h3>
                                 <p><strong>Raza:</strong> {{ mascota.raza }}</p>
                                 <p><strong>Edad:</strong> {{ mascota.edad_formateada }}</p>
-                                <p><strong>Estado:</strong> {{ mascota.get_estado_adopcion_display }}</p>
+                                <p><strong>Estado:</strong> {% if offline_mode %}{{ mascota.estado_display }}{% else %}{{ mascota.get_estado_adopcion_display }}{% endif %}</p>
                                 <p>{{ mascota.descripcion }}</p>
                                 {% if mascota.estado_adopcion == 'disponible' %}
                                     {% if puede_solicitar %}
@@ -37,6 +44,8 @@
                                         {% else %}
                                             <form method="post" action="{% url 'solicitar_adopcion' mascota.pk %}">
                                                 {% csrf_token %}
+                                                <input type="hidden" name="cliente_offline_id" value="{{ cliente_offline_id }}">
+                                                <input type="hidden" name="mascota_offline_id" value="{{ mascota.offline_id }}">
                                                 <button class="btn btn-adopt" type="submit">Solicitar adopción</button>
                                             </form>
                                         {% endif %}
@@ -49,7 +58,17 @@
                             </div>
                         </article>
                         {% empty %}
-                        <p>Aún no hay mascotas registradas.</p>
+                            {% if offline_mode %}
+                                <article class="pet-card">
+                                    <img src="{{ fallback_image_url }}" alt="Dificultades técnicas">
+                                    <div class="pet-info">
+                                        <h3>Información temporalmente no disponible</h3>
+                                        <p>No podemos mostrar esta información en este momento. Inténtalo más tarde.</p>
+                                    </div>
+                                </article>
+                            {% else %}
+                                <p>Aún no hay mascotas registradas.</p>
+                            {% endif %}
                         {% endfor %}
                     </div>
                 </div>
